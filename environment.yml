@@ -1,0 +1,12 @@
+name: rm_finder_env
+channels:
+  - conda-forge
+  - bioconda
+channel_priority: strict
+dependencies:
+  - python=3.10
+  - biopython
+  - diamond
+  - cd-hit
+  - wget
+

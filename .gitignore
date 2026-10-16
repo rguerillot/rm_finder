@@ -1,0 +1,15 @@
+old/
+backup/
+new_rebase_db/
+rebase_db/
+VANANZ_results_new2/
+curation_logs/
+protein_seqs.txt
+*.dmnd
+*.faa
+*.clstr
+*~
+#*#
+__pycache__/
+*.pyc
+.DS_Store

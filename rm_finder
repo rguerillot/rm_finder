@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+import argparse
+import gzip
+import subprocess
+import sys
+import re
+import tempfile
+from pathlib import Path
+from dataclasses import dataclass
+from typing import List, Tuple, Dict
+from Bio import SeqIO
+from collections import defaultdict
+from collections import Counter
+
+REBASE_URL = "ftp://ftp.neb.com/pub/rebase/protein_seqs.txt"
+
+@dataclass
+class RMHit:
+    sample_id: str
+    locus_tag: str
+    contig: str
+    rm_type: str
+    rm_subunit: str
+    rm_name: str
+    pct_cov: float
+    pct_id: float
+    start: int
+    end: int
+    genome_complete: str
+    proximity_complete: str
+    putative_flag: str
+    genome_gene_annotation: str
+    rebase_gene_annotation: str
+    genome_gene_length: int
+    rebase_gene_length: int
+    predicted_recognised_sequence: str
+    size_flag: str
+
+# ---------- DB PREP ----------
+def clean_rebase_txt_to_faa(raw_txt: Path, rebase_faa: Path):
+    print(f"[INFO] Cleaning and converting {raw_txt} to FASTA at {rebase_faa} ...")
+    valid_aas = set("ACDEFGHIKLMNPQRSTVWYBXZJUO*")
+    with open(raw_txt) as fin, open(rebase_faa, "w") as fout:
+        header = None
+        seq_lines = []
+        for line in fin:
+            line = line.strip()
+            if not line or line.startswith("REBASE protein sequences") or line == "<>":
+                continue
+            if line.startswith(">"):
+                # flush previous record
+                if header and seq_lines:
+                    seq = "".join(seq_lines).replace(" ", "").upper()
+                    if set(seq) <= valid_aas and seq:
+                        fout.write(header + "\n")
+                        fout.write(seq + "\n")
+                header = line.replace("\t", " ")  # normalise tabs to spaces
+                seq_lines = []
+            else:
+                seq_lines.append(line)
+        # flush last record
+        if header and seq_lines:
+            seq = "".join(seq_lines).replace(" ", "").upper()
+            if set(seq) <= valid_aas and seq:
+                fout.write(header + "\n")
+                fout.write(seq + "\n")
+
+    count = sum(1 for _ in SeqIO.parse(rebase_faa, "fasta"))
+    print(f"[INFO] Wrote {count} sequences to {rebase_faa}")
+
+def prepare_database(db_folder: Path, threads: int):
+    db_folder.mkdir(exist_ok=True)
+
+    raw_txt = db_folder / "protein_seqs.txt"
+    rebase_faa = db_folder / "rebase_proteins_raw.faa"
+
+    # Step 1: Download if not present
+    if not raw_txt.exists():
+        print(f"[INFO] Downloading REBASE protein database from {REBASE_URL} ...")
+        subprocess.run(["wget", "-O", str(raw_txt), REBASE_URL], check=True)
+    else:
+        print(f"[INFO] Found existing {raw_txt}, skipping download.")
+
+    # Step 2: Clean/convert to FASTA
+    if not rebase_faa.exists() or rebase_faa.stat().st_size == 0:
+        clean_rebase_txt_to_faa(raw_txt, rebase_faa)
+    else:
+        print(f"[INFO] Found existing {rebase_faa} ({rebase_faa.stat().st_size} bytes), skipping conversion.")
+
+    # Step 3: Curate REBASE sequences
+    curated_faa = db_folder / "rebase_proteins_curated.faa"
+    logs_dir = db_folder / "curation_logs"
+
+    print("[INFO] Running REBASE curation...")
+    curate_script = Path(__file__).resolve().parent / "curate_rebase.py"
+    subprocess.run([
+        sys.executable, str(curate_script),
+        "--in_faa", str(rebase_faa),
+        "--out_faa", str(curated_faa),
+        "--logs", str(logs_dir),
+        "--cdhit_id", "0.98",
+        "--threads", str(threads)
+    ], check=True)
+
+    # Step 4: Build DIAMOND DB
+    print("[INFO] Building DIAMOND database from curated FASTA...")
+    subprocess.run([
+        "diamond", "makedb",
+        "--in", str(curated_faa),
+        "-d", str(db_folder / "rebase_proteins")
+    ], check=True)
+
+# ---------- GENOME PROCESS ----------
+def open_gbk(gbk_file: Path):
+    if gbk_file.name.endswith(".gz"):
+        return gzip.open(gbk_file, "rt")
+    return open(gbk_file, "r")
+
+def infer_sample_id(gbk_file: Path) -> str:
+    name = gbk_file.name
+    if name.endswith(".gz"):
+        name = name[:-3]
+    for ext in (".gbk", ".gbff", ".genbank", ".gb"):
+        if name.lower().endswith(ext):
+            return name[:-len(ext)]
+    return Path(name).stem
+
+def extract_proteins_from_gbk(gbk_file: Path, fasta_out: Path) -> Tuple[List[Tuple[str, str, int, int, str]], Dict[str, int]]:
+    coords = []
+    qlen_map = {}
+    cds_counter = 0
+    with open_gbk(gbk_file) as handle, open(fasta_out, "w") as out:
+        for record in SeqIO.parse(handle, "genbank"):
+            contig = record.name if record.name and record.name != "unknown" else record.id
+            for feat in record.features:
+                if feat.type != "CDS":
+                    continue
+                if "pseudo" in feat.qualifiers or "pseudogene" in feat.qualifiers:
+                    continue
+
+                prot_seq = ""
+                if "translation" in feat.qualifiers and feat.qualifiers["translation"]:
+                    prot_seq = feat.qualifiers["translation"][0].strip().replace(" ", "")
+                elif record.seq and len(record.seq) > 0 and set(str(record.seq[:50]).upper()) - {"N", "X", ""}:
+                    try:
+                        table = int(feat.qualifiers.get("transl_table", ["11"])[0])
+                        prot_seq = str(feat.extract(record.seq).translate(table=table, to_stop=True)).strip("*")
+                    except Exception:
+                        prot_seq = ""
+
+                if not prot_seq:
+                    continue
+
+                cds_counter += 1
+                base_id = (
+                    feat.qualifiers.get("locus_tag", [None])[0]
+                    or feat.qualifiers.get("protein_id", [None])[0]
+                    or feat.qualifiers.get("old_locus_tag", [None])[0]
+                    or feat.qualifiers.get("gene", [None])[0]
+                    or f"{contig}_CDS_{cds_counter}"
+                )
+                base_id = re.sub(r"\s+", "_", str(base_id).strip())
+                locus_tag = base_id
+                dup_idx = 2
+                while locus_tag in qlen_map:
+                    locus_tag = f"{base_id}_{dup_idx}"
+                    dup_idx += 1
+
+                raw_annot = (
+                    feat.qualifiers.get("product", [None])[0]
+                    or feat.qualifiers.get("note", [None])[0]
+                    or feat.qualifiers.get("gene", ["hypothetical protein"])[0]
+                )
+                start = int(feat.location.start) + 1
+                end = int(feat.location.end)
+                coords.append((locus_tag, contig, start, end, raw_annot))
+                qlen_map[locus_tag] = len(prot_seq)
+                out.write(f">{locus_tag}\n{prot_seq}\n")
+    return coords, qlen_map
+
+def load_slen_map_and_headers(faa_path):
+    slen_map = {}
+    header_map = {}
+    size_flag_map = {}
+    recseq_map = {}
+    for rec in SeqIO.parse(faa_path, "fasta"):
+        slen_map[rec.id] = len(rec.seq)
+        header_map[rec.id] = rec.description
+        m_flag = re.search(r"size_flag=(\S+)", rec.description)
+        if m_flag:
+            size_flag_map[rec.id] = m_flag.group(1)
+        m_recseq = re.search(r"RecSeq:([^\s|]+)", rec.description)
+        recseq_map[rec.id] = m_recseq.group(1) if m_recseq else ""
+    return slen_map, header_map, size_flag_map, recseq_map
+
+def normalise_rm_type(rm_type: str) -> str:
+    """
+    Map messy rm_type strings to canonical classes:
+      - TypeI, TypeII, TypeIII, TypeIV, TypeIIG
+      - Other:ControlProtein, Other:HomingEndonuclease, Other:OrphanMethyltransferase
+      - Other (fallback)
+
+    Tolerates:
+      - 'putative_' prefix (any case)
+      - underscores/hyphens/spaces after 'Type'
+      - mixed case
+      - trailing descriptors (e.g., _methyltransferase, /methyltransferase, methyl-directed, etc.)
+    """
+    if not isinstance(rm_type, str):
+        return "Other"
+
+    s = rm_type.strip().lower()
+
+    # Remove leading 'putative' + separators if present
+    s = re.sub(r'^\s*putative[\s_-]*', '', s, flags=re.IGNORECASE)
+
+    # Prefer the longest specific types first to avoid partial matches
+    # Use search (not match) and avoid word boundary pitfalls with underscores
+    m = re.search(r'type[\s_-]*(iig|iv|iii|ii|i)', s, flags=re.IGNORECASE)
+    if m:
+        numeral = m.group(1).upper()
+        return f"Type{numeral}"
+
+    # Specific "Other" categories
+    if "control_protein" in s:
+        return "Other:ControlProtein"
+    if "homing_endonuclease" in s:
+        return "Other:HomingEndonuclease"
+    if "orphan_methyltransferase" in s:
+        return "Other:OrphanMethyltransferase"
+
+    # Fallback
+    return "Other"
+
+def normalise_subunit(raw_subunit: str) -> list[str]:
+    """
+    Map raw REBASE subunit descriptions to canonical roles.
+    Handles 'putative', missing 'subunit', hybrids, and varied wording.
+    Returns a list of roles (e.g. ['Restriction'], ['Methyltransferase'], ['Restriction','Methyltransferase']).
+    """
+    if not raw_subunit or raw_subunit.strip().lower() in {"unknown", "na"}:
+        return ["Unknown"]
+
+    text = raw_subunit.lower()
+
+    # Remove 'putative' and extra whitespace
+    text = re.sub(r"\bputative\b", "", text).strip()
+
+    # Remove generic words
+    text = re.sub(r"\b(enzyme|protein|subunit)\b", "", text).strip()
+
+    roles = set()
+
+    # Hybrids first
+    if "restriction enzyme/methyltransferase" in text:
+        roles.update({"Restriction", "Methyltransferase"})
+
+    # Specific matches
+    if "methyl-directed restriction" in text:
+        roles.add("MethylDirectedRestriction")
+        roles.add("Restriction")
+    if "methyl-directed methyltransferase" in text:
+        roles.add("MethylDirectedMethyltransferase")
+        roles.add("Methyltransferase")
+    if "restriction" in text:
+        roles.add("Restriction")
+    if "methyltransferase" in text:
+        roles.add("Methyltransferase")
+    if "specificity" in text:
+        roles.add("Specificity")
+    if "helicase" in text:
+        roles.add("Helicase")
+    if "nicking endonuclease" in text:
+        roles.add("NickingEndonuclease")
+    if "control protein" in text:
+        roles.add("ControlProtein")
+    if "homing endonuclease" in text:
+        roles.add("HomingEndonuclease")
+    if "orphan methyltransferase" in text:
+        roles.add("OrphanMethyltransferase")
+
+    return sorted(roles) if roles else ["Unknown"]
+
+
+# ---------- RM SYSTEM COMPLETION RULES ----------
+def completeness_rules(subunits: set, rm_type: str, accept_nickers: bool = False) -> bool:
+    """Decide if a system is complete based on canonical subunit roles."""
+    if rm_type == "TypeI":
+        return {"Restriction", "Methyltransferase", "Specificity"}.issubset(subunits)
+    elif rm_type == "TypeIIG":
+        return {"Restriction", "Methyltransferase"}.issubset(subunits)
+    elif rm_type == "TypeII":
+        return ({"Restriction", "Methyltransferase"}.issubset(subunits)
+                or (accept_nickers and "NickingEndonuclease" in subunits))
+    elif rm_type == "TypeIII":
+        return {"Restriction", "Methyltransferase"}.issubset(subunits)
+    elif rm_type == "TypeIV":
+        return "MethylDirectedRestriction" in subunits
+    return False
+
+# ---------- PARSE DIAMOND ----------
+def parse_diamond_results(
+    blast_out: Path,
+    coords: List[Tuple[str, str, int, int, str]],
+    qlen_map: Dict[str, int],
+    slen_map: Dict[str, int],
+    header_map: Dict[str, str],
+    size_flag_map: Dict[str, str],
+    recseq_map: Dict[str, str],
+    sample_id: str,
+    cov_thresh: float,
+    id_thresh: float,
+    proximity_bp: int
+) -> List[RMHit]:
+    coord_map = {c[0]: c for c in coords}
+    raw_hits = []
+
+    with open(blast_out) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 12:
+                continue
+
+            qid, sid = parts[0], parts[1]
+            pident = float(parts[2])
+            length = int(parts[3])
+
+            qlen = qlen_map.get(qid)
+            slen = slen_map.get(sid)
+            if qlen is None or slen is None:
+                continue
+
+            coverage = (length / slen) * 100
+            if coverage < cov_thresh or pident < id_thresh:
+                continue
+
+            rebase_header = header_map.get(sid, sid)
+            rm_name = sid.replace("REBASE:", "")
+
+            # Extract the EnzType block up to GenBank (or end)
+            enztype_match = re.search(r"EnzType:([^\t]+?)(?:\s+GenBank:|$)", rebase_header)
+            if enztype_match:
+                enztype_str = re.sub(r"\s+", " ", enztype_match.group(1).strip())
+                # Find the first 'Type' token
+                type_match = re.search(r"(?:putative\s+)?Type[-\s]*(?:IIG|IV|III|II|I)\b", enztype_str, re.IGNORECASE)
+                if type_match:
+                    rm_type_orig = type_match.group(0).strip()
+                    rm_subunit_orig = enztype_str[type_match.end():].strip()
+                else:
+                    rm_type_orig = "Unknown"
+                    rm_subunit_orig = enztype_str
+            else:
+                rm_type_orig = "Unknown"
+                rm_subunit_orig = "Unknown"
+
+            # Strip any inline RecSeq from the subunit phrase
+            rm_subunit_no_recseq = re.sub(r"\bRecSeq:[^\s|]+", "", rm_subunit_orig).strip()
+
+            # Normalise RM type and subunit role
+            rm_type_clean = normalise_rm_type(rm_type_orig)
+            rm_subunit_clean = "/".join(sorted(normalise_subunit(rm_subunit_no_recseq)))
+
+            locus_tag, contig, start, end, genome_annot = coord_map[qid]
+            raw_hits.append((
+                locus_tag, contig, rm_type_clean, rm_subunit_clean, rm_name,
+                coverage, pident, start, end,
+                genome_annot, rebase_header, qlen, slen, size_flag_map.get(sid, ""),
+                sid
+            ))
+
+    # Best hit per locus_tag
+    best_hits = {}
+    for hit in raw_hits:
+        score = hit[5] * hit[6]
+        if hit[0] not in best_hits or score > best_hits[hit[0]][5] * best_hits[hit[0]][6]:
+            best_hits[hit[0]] = hit
+
+    # Genome completeness
+    genome_map: Dict[str, set] = {}
+    for _, _, rm_type_clean, rm_subunit_clean, _, _, _, _, _, _, _, _, _, _, _sid in best_hits.values():
+        genome_map.setdefault(rm_type_clean, set()).update(rm_subunit_clean.split("/"))
+
+    genome_complete_map = {
+        rm_type: completeness_rules(subs, rm_type)
+        for rm_type, subs in genome_map.items()
+    }
+
+    # Proximity completeness
+    prox_complete_map: Dict[Tuple[str, str], bool] = {}
+    grouped = defaultdict(list)
+    for hit in best_hits.values():
+        grouped[(hit[1], hit[2])].append(hit)
+
+    for key, hits_in_group in grouped.items():
+        hits_in_group.sort(key=lambda x: x[7])  # sort by start
+        cluster = []
+        last_end = None
+        for h in hits_in_group:
+            start_h, end_h = h[7], h[8]
+            if last_end is None or start_h - last_end <= proximity_bp:
+                cluster.append(h)
+            else:
+                prox_complete_map[key] = completeness_rules(
+                    set().union(*(hh[3].split("/") for hh in cluster)),
+                    cluster[0][2]
+                )
+                cluster = [h]
+            last_end = end_h
+        if cluster:
+            prox_complete_map[key] = completeness_rules(
+                set().union(*(hh[3].split("/") for hh in cluster)),
+                cluster[0][2]
+            )
+
+    # Build RMHit list
+    rm_hits = []
+    for hit in best_hits.values():
+        (locus_tag, contig, rm_type_clean, rm_subunit_clean, rm_name, cov, pid,
+         start, end, genome_annot, rebase_header, qlen, slen, size_flag, sid) = hit
+
+        recseq_val = recseq_map.get(sid, "") or recseq_map.get(rm_name, "") or recseq_map.get(f"REBASE:{rm_name}", "")
+
+        rm_hits.append(RMHit(
+            sample_id=sample_id,
+            locus_tag=locus_tag,
+            contig=contig,
+            rm_type=rm_type_clean,
+            rm_subunit=rm_subunit_clean,
+            rm_name=rm_name,
+            pct_cov=round(cov, 2),
+            pct_id=round(pid, 2),
+            start=start,
+            end=end,
+            genome_complete=str(genome_complete_map.get(rm_type_clean, False)),
+            proximity_complete=str(prox_complete_map.get((contig, rm_type_clean), False)),
+            putative_flag="putative" if "putative" in rebase_header.lower() else "",
+            genome_gene_annotation=genome_annot,
+            rebase_gene_annotation=rebase_header,
+            genome_gene_length=qlen,
+            rebase_gene_length=slen,
+            predicted_recognised_sequence=recseq_val,
+            size_flag=size_flag
+        ))
+    return rm_hits
+
+
+# ---------- MAIN ----------
+TSV_HEADER = [
+    "sample_id", "locus_tag", "contig",
+    "rm_type", "rm_subunit", "rm_name",
+    "pct_cov", "pct_id", "start", "end",
+    "genome_complete", "proximity_complete", "putative_flag", "size_flag",
+    "genome_gene_length", "rebase_gene_length",
+    "predicted_recognised_sequence",
+    "genome_gene_annotation", "rebase_gene_annotation"
+]
+
+def write_hits_tsv(out_tsv: Path, hits: List[RMHit]):
+    with open(out_tsv, "w") as out:
+        out.write("\t".join(TSV_HEADER) + "\n")
+        for h in hits:
+            out.write("\t".join(map(str, [
+                h.sample_id,
+                h.locus_tag,
+                h.contig,
+                h.rm_type,
+                h.rm_subunit,
+                h.rm_name,
+                h.pct_cov,
+                h.pct_id,
+                h.start,
+                h.end,
+                h.genome_complete,
+                h.proximity_complete,
+                h.putative_flag,
+                h.size_flag,
+                h.genome_gene_length,
+                h.rebase_gene_length,
+                h.predicted_recognised_sequence,
+                h.genome_gene_annotation,
+                h.rebase_gene_annotation
+            ])) + "\n")
+
+GBK_PATTERNS = ("*.gbk", "*.gbff", "*.genbank", "*.gb", "*.gbk.gz", "*.gbff.gz", "*.genbank.gz", "*.gb.gz")
+
+def collect_genome_files(genome_args: List[Path], genome_folder: Path) -> List[Path]:
+    files = []
+    if genome_args:
+        for p in genome_args:
+            if p.is_dir():
+                for ext in GBK_PATTERNS:
+                    files.extend(sorted(p.rglob(ext)))
+            else:
+                files.append(p)
+    if genome_folder:
+        for ext in GBK_PATTERNS:
+            files.extend(sorted(genome_folder.rglob(ext)))
+    seen = set()
+    unique_files = []
+    for f in files:
+        resolved = f.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique_files.append(f)
+    return unique_files
+
+def main():
+    description = """\
+RM Finder - Identify and assess Restriction-Modification (RM) systems from genomes
+----------------------------------------------------------------------------------
+RM Finder scans bacterial or archaeal genomes (GenBank format) against a curated
+REBASE-derived protein database to detect RM system genes, classify them by type
+(I, II, III, IV, IIG), and assess their completeness at both genome and local
+(proximity) levels.
+
+Typical usage:
+  1. Prepare the database (once per REBASE update):
+     rm_finder --prepare_database --db_folder rebase_db --threads 16
+
+  2. Search a single genome:
+     rm_finder --genome sample1.gbk --db_folder rebase_db --output_folder results --threads 8
+
+  3. Search multiple genomes (folder or multiple files):
+     rm_finder --genome_folder genomes_dir/ --db_folder rebase_db --output_folder results --threads 16
+     rm_finder --genome genomes/*.gbk --db_folder rebase_db --output_folder results --threads 16
+"""
+    ap = argparse.ArgumentParser(
+        description=description,
+        formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("--prepare_database", action="store_true", help="Download REBASE and build DIAMOND DB")
+    ap.add_argument("--db_folder", type=Path, default=Path("rebase_db"), help="Database folder")
+    ap.add_argument("--threads", type=int, default=4, help="Threads for CD-HIT/DIAMOND")
+    ap.add_argument("--genome", type=Path, nargs="+", help="One or more genome files in GenBank format (.gbk/.gbff/.gb[.gz])")
+    ap.add_argument("--genome_folder", type=Path, help="Folder containing GenBank genome files (.gbk/.gbff/.gb[.gz])")
+    ap.add_argument("--sample_id", type=str, help="Sample ID for single-genome mode (defaults to filename stem)")
+    ap.add_argument("--cov", type=float, default=90.0, help="Minimum coverage %%")
+    ap.add_argument("--id", type=float, default=90.0, help="Minimum identity %%")
+    ap.add_argument("--proximity_bp", type=int, default=10000, help="Proximity threshold in bp")
+    ap.add_argument("--output_folder", type=Path, help="Folder to write output files into")
+    args = ap.parse_args()
+
+    if args.prepare_database:
+        print(f"[1/1] Preparing REBASE database in {args.db_folder} ...")
+        args.db_folder.mkdir(parents=True, exist_ok=True)
+        prepare_database(args.db_folder, args.threads)
+        print("[DONE] Database prepared.")
+        sys.exit(0)
+
+    genome_files = collect_genome_files(args.genome, args.genome_folder)
+    if not genome_files:
+        ap.error("Provide --genome <file.gbk ...> or --genome_folder <dir> (or use --prepare_database)")
+
+    if args.sample_id and len(genome_files) > 1:
+        ap.error("--sample_id can only be used when analysing a single genome file")
+
+    # Ensure DB exists
+    db_path = args.db_folder / "rebase_proteins.dmnd"
+    if not db_path.exists():
+        ap.error(f"No DIAMOND DB found in {args.db_folder}. Run with --prepare_database first.")
+
+    if args.output_folder:
+        args.output_folder.mkdir(parents=True, exist_ok=True)
+
+    print("[INFO] Loading curated REBASE data ...")
+    curated_faa = args.db_folder / "rebase_proteins_curated.faa"
+    slen_map, header_map, size_flag_map, recseq_map = load_slen_map_and_headers(curated_faa)
+
+    all_hits: List[RMHit] = []
+    total_genomes = len(genome_files)
+
+    for idx, gbk_path in enumerate(genome_files, start=1):
+        sample_id = args.sample_id if args.sample_id else infer_sample_id(gbk_path)
+        prefix = f"[{idx}/{total_genomes}] " if total_genomes > 1 else ""
+
+        proteins_faa = Path(tempfile.NamedTemporaryFile(suffix=".faa", delete=False).name)
+        blast_out = Path(tempfile.NamedTemporaryFile(suffix=".tsv", delete=False).name)
+
+        print(f"[INFO] {prefix}Extracting proteins from {gbk_path.name} (sample: {sample_id}) ...")
+        coords, qlen_map = extract_proteins_from_gbk(gbk_path, proteins_faa)
+
+        if not coords:
+            print(f"[WARNING] {prefix}No CDS features found in {gbk_path.name}, skipping.")
+            proteins_faa.unlink(missing_ok=True)
+            blast_out.unlink(missing_ok=True)
+            continue
+
+        print(f"[INFO] {prefix}Running DIAMOND search ...")
+        subprocess.run([
+            "diamond", "blastp",
+            "--query", str(proteins_faa),
+            "--db", str(args.db_folder / "rebase_proteins"),
+            "--out", str(blast_out),
+            "--outfmt", "6",
+            "--threads", str(args.threads)
+        ], check=True, stderr=subprocess.DEVNULL)
+
+        proteins_faa.unlink(missing_ok=True)
+
+        print(f"[INFO] {prefix}Parsing DIAMOND results ...")
+        hits = parse_diamond_results(
+            blast_out, coords, qlen_map, slen_map, header_map, size_flag_map, recseq_map,
+            sample_id, args.cov, args.id, args.proximity_bp
+        )
+        blast_out.unlink(missing_ok=True)
+
+        out_tsv = (args.output_folder / f"{sample_id}_RM.tsv") if args.output_folder else Path(f"{sample_id}_RM.tsv")
+        print(f"[INFO] {prefix}Writing results to {out_tsv} ...")
+        write_hits_tsv(out_tsv, hits)
+        all_hits.extend(hits)
+
+        type_counts = Counter(h.rm_type for h in hits)
+        print(f"[SUMMARY] RM type counts for sample {sample_id}:")
+        for rm_type, count in sorted(type_counts.items()):
+            print(f"  {rm_type}: {count} gene(s)")
+        print(f"[DONE] Identified {len(hits)} RM-related genes in {sample_id}.")
+
+    if total_genomes > 1:
+        combined_tsv = (args.output_folder / "combined_RM_results.tsv") if args.output_folder else Path("combined_RM_results.tsv")
+        write_hits_tsv(combined_tsv, all_hits)
+        print(f"[DONE] Processed {total_genomes} genomes ({len(all_hits)} total hits). Combined table written to {combined_tsv}")
+
+if __name__ == "__main__":
+    main()
+
+
