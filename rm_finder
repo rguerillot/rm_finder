@@ -5,6 +5,7 @@ import subprocess
 import sys
 import re
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from dataclasses import dataclass
 from typing import List, Tuple, Dict
@@ -177,6 +178,22 @@ def extract_proteins_from_gbk(gbk_file: Path, fasta_out: Path) -> Tuple[List[Tup
                 qlen_map[locus_tag] = len(prot_seq)
                 out.write(f">{locus_tag}\n{prot_seq}\n")
     return coords, qlen_map
+
+def _extract_worker(args_tuple: Tuple[int, Path]):
+    idx, gbk_path = args_tuple
+    sample_id = infer_sample_id(gbk_path)
+    tmp_faa = Path(tempfile.NamedTemporaryFile(suffix=".faa", delete=False).name)
+    coords, qlen_map = extract_proteins_from_gbk(gbk_path, tmp_faa)
+    faa_lines = []
+    if coords:
+        with open(tmp_faa) as f:
+            for line in f:
+                if line.startswith(">"):
+                    faa_lines.append(f">{idx}::{line[1:]}")
+                else:
+                    faa_lines.append(line)
+    tmp_faa.unlink(missing_ok=True)
+    return idx, sample_id, gbk_path.name, coords, qlen_map, "".join(faa_lines)
 
 def load_slen_map_and_headers(faa_path):
     slen_map = {}
@@ -371,12 +388,34 @@ def parse_diamond_results(
                 sid
             ))
 
-    # Best hit per locus_tag
+    # Best hit per locus_tag (prefer normal-length references, mutual coverage * identity, and annotation quality)
     best_hits = {}
     for hit in raw_hits:
-        score = hit[5] * hit[6]
-        if hit[0] not in best_hits or score > best_hits[hit[0]][5] * best_hits[hit[0]][6]:
-            best_hits[hit[0]] = hit
+        sid_h = hit[14]
+        scov_h = hit[5]
+        pident_h = hit[6]
+        qlen_h, slen_h = hit[11], hit[12]
+        qcov_h = (scov_h * slen_h / qlen_h) if qlen_h else scov_h
+        mutual_cov_h = min(qcov_h, scov_h, 100.0)
+        size_flag_h = hit[13]
+        is_normal_len_h = not size_flag_h.startswith("possibly_")
+        is_put_h = "putative" in hit[10].lower()
+        is_type1_motor_h = (hit[2] == "TypeI" and "Specificity" not in hit[3])
+        has_rec_h = (
+            False if is_type1_motor_h
+            else bool(recseq_map.get(sid_h, "") or recseq_map.get(hit[4], "") or recseq_map.get(f"REBASE:{hit[4]}", ""))
+        )
+        rank_key = (
+            round(mutual_cov_h * pident_h, 1),
+            not is_put_h,
+            has_rec_h,
+            is_normal_len_h,
+            pident_h,
+            scov_h
+        )
+        if hit[0] not in best_hits or rank_key > best_hits[hit[0]][0]:
+            best_hits[hit[0]] = (rank_key, hit)
+    best_hits = {k: v[1] for k, v in best_hits.items()}
 
     # Genome completeness
     genome_map: Dict[str, set] = {}
@@ -421,7 +460,10 @@ def parse_diamond_results(
         (locus_tag, contig, rm_type_clean, rm_subunit_clean, rm_name, cov, pid,
          start, end, genome_annot, rebase_header, qlen, slen, size_flag, sid) = hit
 
-        recseq_val = recseq_map.get(sid, "") or recseq_map.get(rm_name, "") or recseq_map.get(f"REBASE:{rm_name}", "")
+        if rm_type_clean == "TypeI" and "Specificity" not in rm_subunit_clean:
+            recseq_val = ""
+        else:
+            recseq_val = recseq_map.get(sid, "") or recseq_map.get(rm_name, "") or recseq_map.get(f"REBASE:{rm_name}", "")
 
         rm_hits.append(RMHit(
             sample_id=sample_id,
@@ -572,23 +614,22 @@ Typical usage:
     all_hits: List[RMHit] = []
     total_genomes = len(genome_files)
 
-    for idx, gbk_path in enumerate(genome_files, start=1):
+    if total_genomes == 1:
+        gbk_path = genome_files[0]
         sample_id = args.sample_id if args.sample_id else infer_sample_id(gbk_path)
-        prefix = f"[{idx}/{total_genomes}] " if total_genomes > 1 else ""
-
         proteins_faa = Path(tempfile.NamedTemporaryFile(suffix=".faa", delete=False).name)
         blast_out = Path(tempfile.NamedTemporaryFile(suffix=".tsv", delete=False).name)
 
-        print(f"[INFO] {prefix}Extracting proteins from {gbk_path.name} (sample: {sample_id}) ...")
+        print(f"[INFO] Extracting proteins from {gbk_path.name} (sample: {sample_id}) ...")
         coords, qlen_map = extract_proteins_from_gbk(gbk_path, proteins_faa)
 
         if not coords:
-            print(f"[WARNING] {prefix}No CDS features found in {gbk_path.name}, skipping.")
+            print(f"[WARNING] No CDS features found in {gbk_path.name}, skipping.")
             proteins_faa.unlink(missing_ok=True)
             blast_out.unlink(missing_ok=True)
-            continue
+            sys.exit(0)
 
-        print(f"[INFO] {prefix}Running DIAMOND search ...")
+        print("[INFO] Running DIAMOND search ...")
         subprocess.run([
             "diamond", "blastp",
             "--query", str(proteins_faa),
@@ -597,10 +638,9 @@ Typical usage:
             "--outfmt", "6",
             "--threads", str(args.threads)
         ], check=True, stderr=subprocess.DEVNULL)
-
         proteins_faa.unlink(missing_ok=True)
 
-        print(f"[INFO] {prefix}Parsing DIAMOND results ...")
+        print("[INFO] Parsing DIAMOND results ...")
         hits = parse_diamond_results(
             blast_out, coords, qlen_map, slen_map, header_map, size_flag_map, recseq_map,
             sample_id, args.cov, args.id, args.proximity_bp
@@ -608,20 +648,71 @@ Typical usage:
         blast_out.unlink(missing_ok=True)
 
         out_tsv = (args.output_folder / f"{sample_id}_RM.tsv") if args.output_folder else Path(f"{sample_id}_RM.tsv")
-        print(f"[INFO] {prefix}Writing results to {out_tsv} ...")
+        print(f"[INFO] Writing results to {out_tsv} ...")
         write_hits_tsv(out_tsv, hits)
-        all_hits.extend(hits)
 
         type_counts = Counter(h.rm_type for h in hits)
         print(f"[SUMMARY] RM type counts for sample {sample_id}:")
         for rm_type, count in sorted(type_counts.items()):
             print(f"  {rm_type}: {count} gene(s)")
         print(f"[DONE] Identified {len(hits)} RM-related genes in {sample_id}.")
+    else:
+        combined_faa = Path(tempfile.NamedTemporaryFile(suffix=".faa", delete=False).name)
+        combined_blast = Path(tempfile.NamedTemporaryFile(suffix=".tsv", delete=False).name)
+        sample_meta = {}
 
-    if total_genomes > 1:
+        print(f"[INFO] Extracting proteins from {total_genomes} genomes using {args.threads} threads ...", flush=True)
+        tasks = [(idx, gbk_path) for idx, gbk_path in enumerate(genome_files, start=1)]
+        with open(combined_faa, "w") as fout, ProcessPoolExecutor(max_workers=max(1, args.threads)) as pool:
+            for idx, sample_id, gbk_name, coords, qlen_map, faa_text in pool.map(_extract_worker, tasks, chunksize=4):
+                if not coords:
+                    print(f"[WARNING] [{idx}/{total_genomes}] No CDS features found in {gbk_name}, skipping.", flush=True)
+                    continue
+                sample_meta[idx] = (sample_id, coords, qlen_map, [])
+                fout.write(faa_text)
+
+        if not sample_meta:
+            combined_faa.unlink(missing_ok=True)
+            combined_blast.unlink(missing_ok=True)
+            sys.exit(0)
+
+        print(f"[INFO] Running batch DIAMOND search across {len(sample_meta)} genomes ...", flush=True)
+        subprocess.run([
+            "diamond", "blastp",
+            "--query", str(combined_faa),
+            "--db", str(args.db_folder / "rebase_proteins"),
+            "--out", str(combined_blast),
+            "--outfmt", "6",
+            "--threads", str(args.threads)
+        ], check=True, stderr=subprocess.DEVNULL)
+        combined_faa.unlink(missing_ok=True)
+
+        with open(combined_blast) as bf:
+            for line in bf:
+                sep = line.find("::")
+                if sep != -1:
+                    s_idx = int(line[:sep])
+                    if s_idx in sample_meta:
+                        sample_meta[s_idx][3].append(line[sep + 2:])
+        combined_blast.unlink(missing_ok=True)
+
+        print(f"[INFO] Parsing DIAMOND results and writing TSV files ...")
+        for idx, (sample_id, coords, qlen_map, blast_lines) in sample_meta.items():
+            s_blast = Path(tempfile.NamedTemporaryFile(suffix=".tsv", delete=False).name)
+            s_blast.write_text("".join(blast_lines))
+            hits = parse_diamond_results(
+                s_blast, coords, qlen_map, slen_map, header_map, size_flag_map, recseq_map,
+                sample_id, args.cov, args.id, args.proximity_bp
+            )
+            s_blast.unlink(missing_ok=True)
+
+            out_tsv = (args.output_folder / f"{sample_id}_RM.tsv") if args.output_folder else Path(f"{sample_id}_RM.tsv")
+            write_hits_tsv(out_tsv, hits)
+            all_hits.extend(hits)
+
         combined_tsv = (args.output_folder / "combined_RM_results.tsv") if args.output_folder else Path("combined_RM_results.tsv")
         write_hits_tsv(combined_tsv, all_hits)
-        print(f"[DONE] Processed {total_genomes} genomes ({len(all_hits)} total hits). Combined table written to {combined_tsv}")
+        print(f"[DONE] Processed {len(sample_meta)} genomes ({len(all_hits)} total hits). Combined table written to {combined_tsv}")
 
 if __name__ == "__main__":
     main()

@@ -3,6 +3,7 @@ backup/
 new_rebase_db/
 rebase_db/
 VANANZ_results_new2/
+VANANZ_rm_finder_results/
 curation_logs/
 protein_seqs.txt
 *.dmnd

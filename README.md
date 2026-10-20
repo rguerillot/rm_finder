@@ -4,25 +4,16 @@
 
 # RM Finder
 
-`rm_finder` is a command-line tool to identify, classify, and assess the completeness of Restriction-Modification (RM) system genes in annotated bacterial and archaeal genomes (GenBank `.gbk` / `.gbff` format) using a curated REBASE protein database and DIAMOND.
+`rm_finder` identifies, classifies, and predicts target recognition site sequences for Restriction-Modification (RM) systems in bacterial and archaeal genomes (GenBank format) using a curated REBASE protein database and DIAMOND.
 
 ---
 
 ## Features
 
-- **Automated REBASE database preparation and curation (`--prepare_database`)**:
-  - Downloads `protein_seqs.txt` from REBASE and converts sequences to FASTA (`rebase_proteins_raw.faa`).
-  - Runs `curate_rebase.py` to compute expected length bounds (median +/- 1.5 IQR), flag abnormally short (`possibly_truncated`) or long (`possibly_extended`) sequences, cluster sequences with CD-HIT at 98% identity, and select representative sequences per cluster (`rebase_proteins_curated.faa`).
-  - Compiles a non-redundant DIAMOND protein database (`rebase_proteins.dmnd`).
-- **Broad GenBank compatibility**:
-  - Supports GenBank files from Prokka, Bakta, NCBI PGAP/RefSeq, and RAST (`.gbk`, `.gbff`, `.gb`, `.genbank`, including `.gz` compressed files), automatically translating CDS features if `/translation` qualifiers are absent.
-- **Single-genome and multi-genome batch modes**:
-  - Analyse a single genome or an entire folder/list of genomes in one command, loading the REBASE reference data once and automatically producing both per-sample tables (`<sample_id>_RM.tsv`) and a merged table (`combined_RM_results.tsv`).
-- **Standardised RM type and subunit classification**:
-  - Normalises heterogeneous REBASE headers into canonical RM classes (`TypeI`, `TypeII`, `TypeIIG`, `TypeIII`, `TypeIV`, `Other:ControlProtein`, `Other:HomingEndonuclease`, `Other:OrphanMethyltransferase`, or `Other`) and subunit roles (`Restriction`, `Methyltransferase`, `Specificity`, `MethylDirectedRestriction`, `Helicase`, `NickingEndonuclease`, `ControlProtein`, etc.).
-- **Dual completeness metrics**:
-  - **Genome-level completeness (`genome_complete`)**: Whether all required subunits for an RM system type are present anywhere in the genome.
-  - **Proximity-level completeness (`proximity_complete`)**: Whether all required subunits for an RM system type occur within `--proximity_bp` (default: `10000` bp) on the same contig.
+- **REBASE database preparation (`--prepare_database`)**: Downloads REBASE protein sequences, flags abnormal protein lengths, clusters sequences with CD-HIT to retain the best-annotated representative per cluster, and builds a DIAMOND database.
+- **RM classification and recognition site prediction**: Classifies hits by RM type (`TypeI`, `TypeII`, `TypeIIG`, `TypeIII`, `TypeIV`) and subunit role (`Restriction`, `Methyltransferase`, `Specificity`), and predicts the recognised DNA target sequence (`RecSeq`) for specificity-determining subunits.
+- **System completeness assessment**: Evaluates whether all required subunits of an RM system are present across the genome (`genome_complete`) or co-located within a defined distance on the same contig (`proximity_complete`).
+- **Single-genome and batch modes**: Processes individual GenBank files or entire genome directories in parallel, outputting per-sample TSV files (`<sample_id>_RM.tsv`) and a combined table (`combined_RM_results.tsv`).
 
 ---
 
